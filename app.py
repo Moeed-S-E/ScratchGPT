@@ -9,6 +9,7 @@ import torch
 
 from generation.sampler import TextGenerator
 from tokenizer.bpe_tokenizer import BPETokenizer
+from tokenizer.byte_tokenizer import ByteTokenizer
 from tokenizer.char_tokenizer import CharTokenizer
 
 st.set_page_config(page_title="ScratchGPT", page_icon="◐", layout="wide")
@@ -18,6 +19,7 @@ BPE_PATH = "tokenizer/bpe_512.json"
 MODELS = {
     "V1 Char": {"checkpoint": "checkpoints/gpt_v1.pt", "train": "python main.py"},
     "V2 BPE": {"checkpoint": "checkpoints/gpt_v2.pt", "train": "python train_v2.py"},
+    "V3 Byte": {"checkpoint": "checkpoints/gpt_v3.pt", "train": "python train_v3.py"},
 }
 
 INK, MUTED, LINE, PINE = "#161616", "#6B6B66", "#E4E4DE", "#0F5C46"
@@ -73,6 +75,11 @@ def load_bpe() -> BPETokenizer:
     return BPETokenizer.load(BPE_PATH)
 
 
+@st.cache_resource
+def load_byte_tokenizer() -> ByteTokenizer:
+    return ByteTokenizer()
+
+
 @st.cache_data
 def chars_per_token() -> float:
     """Measured on a slice of the validation split."""
@@ -123,16 +130,25 @@ with st.sidebar:
     version = st.radio("Model", list(MODELS), horizontal=True)
 
 is_bpe = version == "V2 BPE"
+is_byte = version == "V3 Byte"
 checkpoint = MODELS[version]["checkpoint"]
 missing = [p for p in [checkpoint] + ([BPE_PATH] if is_bpe else []) if not os.path.exists(p)]
 if missing:
     st.error(f"Missing `{'`, `'.join(missing)}`. Run `{MODELS[version]['train']}` to create it.")
     st.stop()
 
-tokenizer = load_bpe() if is_bpe else load_char_tokenizer()
-# Both tokenizers can only encode characters seen in training
-alphabet = tokenizer.char_to_id if is_bpe else tokenizer.stoi # type: ignore
-unit = "tokens" if is_bpe else "characters"
+if is_bpe:
+    tokenizer = load_bpe()
+    alphabet = tokenizer.char_to_id  # type: ignore
+    unit = "tokens"
+elif is_byte:
+    tokenizer = load_byte_tokenizer()
+    alphabet = None
+    unit = "bytes"
+else:
+    tokenizer = load_char_tokenizer()
+    alphabet = tokenizer.stoi  # type: ignore
+    unit = "characters"
 generator, ckpt = load_generator(checkpoint)
 cfg = generator.model.config
 total_params = sum(p.numel() for p in generator.model.parameters())
@@ -154,7 +170,8 @@ with st.sidebar:
         "Context": f"{cfg.block_size} {unit}",
         "Vocabulary": f"{cfg.vocab_size} {unit}",
         "Best val loss": f"{ckpt['val_loss']:.4f}",
-        "Loss per character": f"{ckpt['val_loss'] / (chars_per_token() if is_bpe else 1):.4f}",
+        "Bits per byte": f"{ckpt['val_loss'] / math.log(2):.4f}" if is_byte else
+                         f"{ckpt['val_loss'] / (chars_per_token() if is_bpe else 1):.4f}",
         "At step": ckpt["step"],
     }
     rows = "".join(f"<span>{k}</span><b>{v}</b>" for k, v in specs.items())
@@ -172,9 +189,12 @@ with tab_gen:
     preset = st.radio("Starter", list(presets), horizontal=True)
     prompt_text = st.text_area("Prompt", value=presets[preset], height=110)
 
-    valid_prompt = "".join(c for c in prompt_text if c in alphabet)
-    if len(valid_prompt) != len(prompt_text):
-        st.warning("Characters outside the model's vocabulary will be removed.")
+    if is_byte:
+        valid_prompt = prompt_text
+    else:
+        valid_prompt = "".join(c for c in prompt_text if c in alphabet)
+        if len(valid_prompt) != len(prompt_text):
+            st.warning("Characters outside the model's vocabulary will be removed.")
 
     if st.button("Generate text", type="primary"):
         if not valid_prompt:
@@ -200,10 +220,25 @@ with tab_gen:
         st.download_button("Download text", text, file_name=f"gpt_{version[:2].lower()}.txt")
 
 with tab_tok:
-    st.caption("See how BPE groups characters into subwords. Hover a token to see its ID.")
-    if not os.path.exists(BPE_PATH):
-        st.info("Run `python train_v2.py` to create the BPE tokenizer.")
-    else:
+    if is_byte:
+        st.caption("See the UTF-8 bytes used by V3. Hover a byte to see its decimal ID.")
+        raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nCafé — hear me speak ☕")
+        ids = tokenizer.encode(raw)
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Characters", len(raw))
+        m2.metric("UTF-8 bytes", len(ids))
+        m3.metric("Bytes per character", f"{len(ids) / len(raw):.2f}" if raw else "0")
+        chips = "".join(
+            f'<i title="Byte {i}">{html.escape(chr(i) if 32 <= i <= 126 else "↵" if i == 10 else f"0x{i:02X}")}</i> '
+            for i in ids
+        )
+        st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
+        with st.expander("Byte IDs"):
+            st.code(str(ids), language="text")
+    elif is_bpe:
+        st.caption("See how BPE groups characters into subwords. Hover a token to see its ID.")
+        if not os.path.exists(BPE_PATH):
+            st.info("Run `python train_v2.py` to create the BPE tokenizer.")
         bpe = load_bpe()
         raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nBefore we proceed any further, hear me speak.")
         clean = "".join(c for c in raw if c in bpe.char_to_id)
@@ -224,6 +259,23 @@ with tab_tok:
             st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
             with st.expander("Token IDs"):
                 st.code(str(ids), language="text")
+    else:
+        st.caption("See the individual characters used by V1. Hover a character to see its ID.")
+        char_tokenizer = load_char_tokenizer()
+        raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nBefore we proceed any further.")
+        clean = "".join(c for c in raw if c in char_tokenizer.stoi)
+        if clean != raw:
+            st.warning("Characters outside the model's vocabulary were removed.")
+        if clean:
+            ids = char_tokenizer.encode(clean)
+            m1, m2 = st.columns(2)
+            m1.metric("Characters", len(clean))
+            m2.metric("Vocabulary", len(char_tokenizer.stoi))
+            chips = "".join(
+                f'<i title="ID {i}">{html.escape(char_tokenizer.itos[i]).replace(" ", "·").replace("\n", "↵")}</i> '
+                for i in ids
+            )
+            st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
 
 with tab_attn:
     st.caption("See which earlier tokens each token looks at. Future positions are always zero.")
@@ -232,12 +284,15 @@ with tab_attn:
     layer_idx = col2.selectbox("Layer", range(cfg.n_layer))
     head_idx = col3.selectbox("Head", range(cfg.n_head))
 
-    seq = "".join(c for c in sample if c in alphabet)
+    seq = sample if is_byte else "".join(c for c in sample if c in alphabet)
     token_ids = tokenizer.encode(seq)[-cfg.block_size:] if seq else []
     if len(token_ids) >= 2:
         ids = torch.tensor([token_ids], dtype=torch.long)
         weights = extract_attention_weights(generator, ids, layer_idx, head_idx).numpy()
-        labels = [f"{i}: {repr(tokenizer.decode([t]))[1:-1]}" for i, t in enumerate(token_ids)]
+        if is_byte:
+            labels = [f"{i}: 0x{t:02X}" for i, t in enumerate(token_ids)]
+        else:
+            labels = [f"{i}: {repr(tokenizer.decode([t]))[1:-1]}" for i, t in enumerate(token_ids)]
         fig = px.imshow(
             weights, x=labels, y=labels,
             color_continuous_scale=["#FFFFFF", "#9DC3AE", PINE, "#08261D"],

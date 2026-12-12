@@ -2,7 +2,7 @@
 
 A miniature GPT-style decoder-only Transformer implemented and trained from scratch in **PyTorch** to master the internal mathematics, tensor mechanics, and engineering trade-offs of modern Large Language Models without relying on high-level `transformers` abstractions.
 
-It ships in two versions: **V1** (character-level) and **V2** (from-scratch BPE subwords), comparable side by side in a Streamlit app.
+It ships in three versions: **V1** (character-level), **V2** (from-scratch BPE subwords), and **V3** (UTF-8 byte-level), comparable side by side in a Streamlit app.
 
 ---
 
@@ -71,7 +71,8 @@ ScratchGPT/
 ├── tokenizer/
 │   ├── char_tokenizer.py      # V1: character-level vocabulary (stoi / itos)
 │   ├── bpe_tokenizer.py       # V2: Byte-Pair Encoding tokenizer
-│   └── bpe_512.json           # Saved V2 vocabulary and merge rules
+│   ├── bpe_512.json           # Saved V2 vocabulary and merge rules
+│   └── byte_tokenizer.py      # V3: UTF-8 byte-level tokenizer (256 values)
 ├── data/
 │   ├── input.txt              # Tiny Shakespeare corpus (1,115,394 chars, 65 unique)
 │   └── dataset.py             # Contiguous 90/10 train/val split & shifted batch sampler
@@ -91,7 +92,8 @@ ScratchGPT/
 ├── checkpoints/               # Saved model checkpoints (.pt)
 ├── main.py                    # End-to-end V1 training entry point
 ├── train_v2.py                # V2 BPE training entry point
-├── app.py                     # Streamlit app: V1/V2 switcher & visualizers
+├── train_v3.py                # V3 byte-level training entry point
+├── app.py                     # Streamlit app: V1/V2/V3 switcher & visualizers
 ├── generate.py                # Inference & sampling strategy comparison script
 └── requirements.txt           # Reproducible CPU-only dependencies
 ```
@@ -102,15 +104,15 @@ ScratchGPT/
 
 Tuned to train cleanly on lightweight consumer hardware (Ryzen 5 7430U, 8 GB RAM, CPU-only):
 
-| Hyperparameter | V1 | V2 | Description |
-| --- | --- | --- | --- |
-| `vocab_size` | `65` | `512` | Characters (V1) or BPE subwords (V2) |
-| `block_size` | `128` | `128` | Maximum context window length |
-| `n_embd` | `128` | `128` | Embedding / hidden channel dimension ($C$) |
-| `n_head` | `4` | `4` | Parallel causal attention heads ($d_h = 32$) |
-| `n_layer` | `4` | `4` | Stacked Transformer decoder blocks |
-| `dropout` | `0.1` | `0.1` | Regularization rate across attention & MLP |
-| **Parameters** | **~817K** | **~931K** | About 3–4 MB of weights |
+| Hyperparameter | V1 | V2 | V3 | Description |
+| --- | --- | --- | --- | --- |
+| `vocab_size` | `65` | `512` | `256` | Characters, BPE subwords, or UTF-8 bytes |
+| `block_size` | `128` | `128` | `128` | Maximum context window length |
+| `n_embd` | `128` | `128` | `128` | Embedding / hidden channel dimension ($C$) |
+| `n_head` | `4` | `4` | `4` | Parallel causal attention heads ($d_h = 32$) |
+| `n_layer` | `4` | `4` | `4` | Stacked Transformer decoder blocks |
+| `dropout` | `0.1` | `0.1` | `0.1` | Regularization rate across attention & MLP |
+| **Parameters** | **~817K** | **~931K** | **~866K** | About 3–4 MB of weights |
 
 ---
 
@@ -150,15 +152,29 @@ python train_v2.py
 
 > V1 and V2 losses are not directly comparable: V1 is measured per character, V2 per subword token. Divide the V2 loss by its average characters per token for a fairer comparison.
 
-### 4. Launch the Web App
+### 4. Train ScratchGPT V3
 
-Switch between V1 and V2, generate text, inspect subword tokens and attention heatmaps, and view training curves:
+Encodes text as raw UTF-8 bytes, so the model has a fixed 256-value vocabulary and no out-of-vocabulary tokens. Trains for 2,500 steps and saves to `checkpoints/gpt_v3.pt` and `experiments/v3_loss_curve.png`:
+
+```bash
+python train_v3.py
+```
+
+* **Untrained Theoretical Baseline Loss:** $\ln(256) \approx 5.5452$
+* **Trained V3 Validation Loss (2,250 steps):** `1.7678`
+* **Bits Per Byte:** `2.5505`
+
+The byte-level loss is directly comparable to V1 and V2 by characters/bytes converted to bits-per-byte where needed.
+
+### 5. Launch the Web App
+
+Switch between V1, V2, and V3; generate text; inspect characters, subword tokens, or UTF-8 bytes; and view attention heatmaps and training curves:
 
 ```bash
 streamlit run app.py
 ```
 
-### 5. Generate Shakespearean Text
+### 6. Generate Shakespearean Text
 
 Loads the trained V1 checkpoint and compares Conservative (`T=0.6`), Balanced (`T=0.8`), and Creative (`T=1.1`) sampling:
 
@@ -172,7 +188,7 @@ python generate.py
 
 * [x] **V1 — Character-Level GPT:** End-to-end decoder architecture trained on Tiny Shakespeare (`vocab_size=65`).
 * [x] **V2 — Subword / BPE Tokenizer:** Replace character tokens with Byte-Pair Encoding to compress sequence length and capture morphemes.
-* [ ] **V3 — Byte-Level GPT:** UTF-8 byte vocabulary (`vocab_size=256`) for universal text representation without out-of-vocabulary tokens.
+* [x] **V3 — Byte-Level GPT:** UTF-8 byte vocabulary (`vocab_size=256`) for universal text representation without out-of-vocabulary tokens.
 * [ ] **V4 — Architectural Upgrades:** RMSNorm, SwiGLU feed-forward layers, Rotary Position Embeddings (RoPE), and KV-cache inference.
 
 ---
