@@ -2,6 +2,8 @@
 
 A miniature GPT-style decoder-only Transformer implemented and trained from scratch in **PyTorch** to master the internal mathematics, tensor mechanics, and engineering trade-offs of modern Large Language Models without relying on high-level `transformers` abstractions.
 
+It ships in two versions: **V1** (character-level) and **V2** (from-scratch BPE subwords), comparable side by side in a Streamlit app.
+
 ---
 
 ## Architecture Overview
@@ -67,7 +69,9 @@ Applies **Temperature scaling** ($z_i / T$), **Top-K filtering**, and **Top-P (N
 ```text
 ScratchGPT/
 ├── tokenizer/
-│   └── char_tokenizer.py      # Character-level vocabulary (stoi / itos)
+│   ├── char_tokenizer.py      # V1: character-level vocabulary (stoi / itos)
+│   ├── bpe_tokenizer.py       # V2: Byte-Pair Encoding tokenizer
+│   └── bpe_512.json           # Saved V2 vocabulary and merge rules
 ├── data/
 │   ├── input.txt              # Tiny Shakespeare corpus (1,115,394 chars, 65 unique)
 │   └── dataset.py             # Contiguous 90/10 train/val split & shifted batch sampler
@@ -85,27 +89,28 @@ ScratchGPT/
 │   └── sampler.py             # Autoregressive generator (Temperature, Top-K, Top-P)
 ├── experiments/               # Loss curves, attention heatmaps & ablation studies
 ├── checkpoints/               # Saved model checkpoints (.pt)
-├── notebooks/                 # Interactive exploration & visualizations
 ├── main.py                    # End-to-end V1 training entry point
+├── train_v2.py                # V2 BPE training entry point
+├── app.py                     # Streamlit app: V1/V2 switcher & visualizers
 ├── generate.py                # Inference & sampling strategy comparison script
 └── requirements.txt           # Reproducible CPU-only dependencies
 ```
 
 ---
 
-## V1 Model Configuration (CPU-Optimized)
+## Model Configurations (CPU-Optimized)
 
 Tuned to train cleanly on lightweight consumer hardware (Ryzen 5 7430U, 8 GB RAM, CPU-only):
 
-| Hyperparameter | Value | Description |
-| --- | --- | --- |
-| `vocab_size` | `65` | Unique characters in Tiny Shakespeare |
-| `block_size` | `128` | Maximum context window length |
-| `n_embd` | `128` | Embedding / hidden channel dimension ($C$) |
-| `n_head` | `4` | Parallel causal attention heads ($d_h = 32$) |
-| `n_layer` | `4` | Stacked Transformer decoder blocks |
-| `dropout` | `0.1` | Regularization rate across attention & MLP |
-| **Parameters** | **~817K** | Compact ~3.2 MB memory footprint |
+| Hyperparameter | V1 | V2 | Description |
+| --- | --- | --- | --- |
+| `vocab_size` | `65` | `512` | Characters (V1) or BPE subwords (V2) |
+| `block_size` | `128` | `128` | Maximum context window length |
+| `n_embd` | `128` | `128` | Embedding / hidden channel dimension ($C$) |
+| `n_head` | `4` | `4` | Parallel causal attention heads ($d_h = 32$) |
+| `n_layer` | `4` | `4` | Stacked Transformer decoder blocks |
+| `dropout` | `0.1` | `0.1` | Regularization rate across attention & MLP |
+| **Parameters** | **~817K** | **~931K** | About 3–4 MB of weights |
 
 ---
 
@@ -132,9 +137,30 @@ python main.py
 * **Untrained Theoretical Baseline Loss:** $-\ln(1/65) \approx 4.1744$
 * **Trained V1 Validation Loss (2,500 steps):** `~1.55 – 1.65`
 
-### 3. Generate Shakespearean Text
+### 3. Train ScratchGPT V2
 
-Loads the trained checkpoint and compares Conservative (`T=0.6`), Balanced (`T=0.8`), and Creative (`T=1.1`) sampling:
+Learns a 512-token BPE vocabulary (cached in `tokenizer/bpe_512.json`), then trains for 2,500 steps (batch size 32, learning rate `5e-4` → `5e-5`, 100 warmup steps). Saves to `checkpoints/gpt_v2.pt` and `experiments/v2_loss_curve.png`:
+
+```bash
+python train_v2.py
+```
+
+* **Untrained Theoretical Baseline Loss:** $\ln(512) \approx 6.2383$
+* **Trained V2 Validation Loss (2,500 steps):** `add your result`
+
+> V1 and V2 losses are not directly comparable: V1 is measured per character, V2 per subword token. Divide the V2 loss by its average characters per token for a fairer comparison.
+
+### 4. Launch the Web App
+
+Switch between V1 and V2, generate text, inspect subword tokens and attention heatmaps, and view training curves:
+
+```bash
+streamlit run app.py
+```
+
+### 5. Generate Shakespearean Text
+
+Loads the trained V1 checkpoint and compares Conservative (`T=0.6`), Balanced (`T=0.8`), and Creative (`T=1.1`) sampling:
 
 ```bash
 python generate.py
@@ -145,15 +171,15 @@ python generate.py
 ## Progressive Model Roadmap
 
 * [x] **V1 — Character-Level GPT:** End-to-end decoder architecture trained on Tiny Shakespeare (`vocab_size=65`).
-* [ ] **V2 — Subword / BPE Tokenizer:** Replace character tokens with Byte-Pair Encoding to compress sequence length and capture morphemes.
+* [x] **V2 — Subword / BPE Tokenizer:** Replace character tokens with Byte-Pair Encoding to compress sequence length and capture morphemes.
 * [ ] **V3 — Byte-Level GPT:** UTF-8 byte vocabulary (`vocab_size=256`) for universal text representation without out-of-vocabulary tokens.
 * [ ] **V4 — Architectural Upgrades:** RMSNorm, SwiGLU feed-forward layers, Rotary Position Embeddings (RoPE), and KV-cache inference.
 
 ---
 
-## Planned Ablation & Visualization Experiments
+## Ablation & Visualization Experiments
 
-* [ ] **Attention Weight Visualization:** Extract and plot head-level causal attention matrices across character sequences.
+* [x] **Attention Weight Visualization:** Head-level causal attention heatmaps for both versions, in the web app.
 * [ ] **Single-Head vs. Multi-Head Attention:** Compare validation loss at equal parameter counts (`1×128` vs. `4×32`).
 * [ ] **Residual Connection Ablation:** Measure gradient norm decay and training instability when skip connections are removed.
 * [ ] **Context Length & Depth Scaling:** Evaluate `block_size` (`64` vs. `128` vs. `256`) and `n_layer` (`2` vs. `4` vs. `6`).
