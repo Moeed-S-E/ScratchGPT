@@ -196,7 +196,7 @@ python generate.py
 ## Ablation & Visualization Experiments
 
 * [x] **Attention Weight Visualization:** Head-level causal attention heatmaps for both versions, in the web app.
-* [ ] **Single-Head vs. Multi-Head Attention:** Compare validation loss at equal parameter counts (`1×128` vs. `4×32`).
+* [x] **Single-Head vs. Multi-Head Attention:** Compare validation loss at equal parameter counts (`1×128` vs. `4×32`).
 * [ ] **Residual Connection Ablation:** Measure gradient norm decay and training instability when skip connections are removed.
 * [ ] **Context Length & Depth Scaling:** Evaluate `block_size` (`64` vs. `128` vs. `256`) and `n_layer` (`2` vs. `4` vs. `6`).
 * [ ] **Sampling Trade-Offs:** Systematic comparison of Temperature, Top-K, and Top-P on repetition and coherence.
