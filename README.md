@@ -1,66 +1,179 @@
-# ScratchGPT — Decoder-Only Transformer Built From Scratch
+<div align="center">
 
-A miniature GPT-style decoder-only Transformer implemented and trained from scratch in **PyTorch** to master the internal mathematics, tensor mechanics, and engineering trade-offs of modern Large Language Models without relying on high-level `transformers` abstractions.
+# ScratchGPT
 
-It ships in three versions: **V1** (character-level), **V2** (from-scratch BPE subwords), and **V3** (UTF-8 byte-level), comparable side by side in a Streamlit app.
+**A GPT built from the matrix math up, then upgraded piece by piece into a modern decoder.**
+
+![Python](https://img.shields.io/badge/Python-161616?style=flat-square&logo=python&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-0F5C46?style=flat-square&logo=pytorch&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-161616?style=flat-square&logo=streamlit&logoColor=white)
+![Training](https://img.shields.io/badge/Training-CPU_only-0F5C46?style=flat-square)
+
+[Evolution](#evolution-v1--v4) · [Architecture](#architecture) · [Math](#core-math) · [Results](#model-configuration) · [Quickstart](#quickstart)
+
+</div>
 
 ---
 
-## Architecture Overview
+ScratchGPT is a decoder-only Transformer written in **PyTorch** without high-level `transformers` abstractions. Attention, tokenizers, sampling and the KV-cache are implemented in the project, so each can be read, changed and measured.
 
-ScratchGPT follows the **Pre-LN (Pre-Layer Normalization)** decoder-only Transformer design:
+**Highlights**
 
-```text
-Input Token IDs (B, T)
-       │
-       ├──► Token Embedding Table (V × C)
-       └──► Positional Embedding Table (T_max × C)
-                 │
-                 ▼  (+) + Dropout
-       ┌─────────────────────────┐
-       │   Transformer Block × N │
-       │  ┌───────────────────┐  │
-       │  │ LayerNorm         │  │
-       │  │ Causal Multi-Head │  │
-       │  │ Self-Attention    │  │
-       │  └─────────┬─────────┘  │
-       │            ▼ (+) Residual
-       │  ┌───────────────────┐  │
-       │  │ LayerNorm         │  │
-       │  │ Feed-Forward MLP  │  │
-       │  │ (4× C, GELU)      │  │
-       │  └─────────┬─────────┘  │
-       │            ▼ (+) Residual
-       └─────────────────────────┘
-                 │
-                 ▼
-         Final LayerNorm
-                 │
-                 ▼
-     Linear LM Head (C → V)
-                 │
-                 ▼
-       Next-Token Logits (B, T, V)
+- **Four versions** that move from character tokens to RoPE, RMSNorm and SwiGLU.
+- **Three tokenizers:** character, Byte-Pair Encoding and UTF-8 bytes.
+- **Small enough to inspect:** under 1M parameters for V1–V3, trained on a laptop CPU.
+- **Interactive app** for generation, tokenization, attention heatmaps and loss curves.
+
+---
+
+## Evolution: V1 → V4
+
+| | V1 | V2 | V3 | V4 |
+| --- | --- | --- | --- | --- |
+| **Tokenizer** | Character (65) | BPE subword (512) | UTF-8 byte (256) | BPE (512) or character (65) |
+| **Positions** | Learned | Learned | Learned | RoPE |
+| **Normalization** | LayerNorm | LayerNorm | LayerNorm | RMSNorm |
+| **Attention** | 4 separate heads | 4 separate heads | 4 separate heads | Fused QKV + KV-cache |
+| **Feed-forward** | GELU, 128→512→128 | GELU, 128→512→128 | GELU, 128→512→128 | SwiGLU, 128→352→128 |
+| **LM head** | Independent | Independent | Independent | Weight-tied |
+| **Checkpoint** | `gpt_v1.pt` | `gpt_v2.pt` | `gpt_v3.pt` | `gpt_v4.pt` |
+
+---
+
+```mermaid
+flowchart LR
+    V1["V1<br/>Characters"] -->|compress text| V2["V2<br/>BPE subwords"]
+    V2 -->|cover any text| V3["V3<br/>UTF-8 bytes"]
+    V3 -->|modernise the block| V4["V4<br/>RoPE · RMSNorm<br/>SwiGLU · KV-cache"]
 ```
 
-### Core Mathematical Components
+### Why each step
 
-1. **Input Representation:**
+| Step | Problem | Change | Trade-off |
+| --- | --- | --- | --- |
+| V1 → V2 | A 128-character window holds very little text | Merge frequent pairs into subwords | Larger embedding and output layers |
+| V2 → V3 | Unseen characters can't be encoded | Use the 256 possible byte values | Longer sequences for non-ASCII text |
+| V3 → V4 | Learned positions are a fixed table, and decoding repeats work | RoPE and KV-cache, plus RMSNorm and SwiGLU | More intricate inference code |
 
-$$X_0 = W_e[x] + W_p[p] \in \mathbb{R}^{B \times T \times C}$$
+---
 
-2. **Scaled Dot-Product Causal Self-Attention:**
+## Architecture
 
-$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^\top}{\sqrt{d_h}} + M_{\text{causal}}\right)V$$
+### V1–V3: GPT-2 style Pre-LN decoder
 
-where $d_h = C / n_{\text{heads}}$. Scaling by $\sqrt{d_h}$ prevents dot-product variance explosion, and $M_{\text{causal}}$ sets upper-triangular entries ($j > i$) to $-\infty$ to prevent future-token leakage.
+The three versions differ only in the tokenizer and vocabulary size `V`.
 
-3. **Pre-LN Residual Decoder Block:**
+```text
+              Token IDs (B, T)
+         ┌───────────┴───────────┐
+         ▼                       ▼
+ Token Embedding (V×128)  Position Embedding (128×128)
+         └───────────┬───────────┘
+                     ▼  (+) → Dropout
+   ╔═════════════════════════════════════╗
+   ║  DECODER BLOCK (× 4)                ║
+   ║  x ─────────────────────┐           ║
+   ║  LayerNorm              │           ║
+   ║  Causal Self-Attention  │ 4 × 32    ║
+   ║  (+) ◄──────────────────┘           ║
+   ║   ├─────────────────────┐           ║
+   ║  LayerNorm              │           ║
+   ║  FFN 128→512 (GELU)→128 │           ║
+   ║  (+) ◄──────────────────┘           ║
+   ╚═════════════════════════════════════╝
+                     ▼
+     Final LayerNorm → LM Head (128→V)
+                     ▼
+            Logits (B, T, V)
+```
 
-$$x_1 = x + \text{MultiHeadAttention}(\text{LayerNorm}_1(x)), \qquad x_2 = x_1 + \text{FeedForward}(\text{LayerNorm}_2(x_1))$$
+### V4: modern Llama-style decoder
 
-4. **Autoregressive Decoding:**
-Applies **Temperature scaling** ($z_i / T$), **Top-K filtering**, and **Top-P (Nucleus) sampling** while cropping context to the trailing `block_size` tokens.
+```text
+              Token IDs (B, T)
+                     ▼
+        Token Embedding (V×128) ◄────────────┐
+                     ▼  Dropout              │
+   ╔═════════════════════════════════════╗   │
+   ║  DECODER BLOCK (× 4)                ║   │
+   ║  x ─────────────────────┐           ║   │
+   ║  RMSNorm                │           ║   │ weight
+   ║  Fused QKV (128→384)    │           ║   │ tying
+   ║  RoPE on Q, K           │ KV-cache  ║   │
+   ║  Causal Attention       │           ║   │
+   ║  (+) ◄──────────────────┘           ║   │
+   ║   ├─────────────────────┐           ║   │
+   ║  RMSNorm                │           ║   │
+   ║  SwiGLU 128→352→128     │           ║   │
+   ║  (+) ◄──────────────────┘           ║   │
+   ╚═════════════════════════════════════╝   │
+                     ▼                       │
+       Final RMSNorm → LM Head (128→V) ──────┘
+                     ▼
+            Logits (B, T, V)
+```
+
+### V4 inference: prefill, then cached decode
+
+```text
+PREFILL   Prompt [t0 … tp-1] ──► model ──► KV-cache (B, 4, Tp, 32) ──► sample tp
+
+DECODE    [tp] ──► rotate at position Tp ──► append K, V to cache
+               ──► attend over Tp+1 keys ──► sample tp+1 ──► repeat
+```
+
+With a cache, each new token costs O(T) attention work instead of O(T²). Once the sequence reaches the 128-token context window, the app rebuilds the cache over a sliding window at every step, so the speed-up applies only up to that length.
+
+---
+
+## Following a Tensor Through V1–V3
+
+With batch `B`, sequence length `T ≤ 128`, width `C = 128` and vocabulary `V`:
+
+| Stage | Output shape |
+| --- | --- |
+| Token IDs | `(B, T)` |
+| Token + position embeddings | `(B, T, 128)` |
+| Q, K, V per head | `(B, T, 32)` |
+| Attention weights per head | `(B, T, T)` |
+| 4 heads concatenated and projected | `(B, T, 128)` |
+| FFN hidden layer | `(B, T, 512)` |
+| Block output | `(B, T, 128)` |
+| Logits | `(B, T, V)` |
+
+---
+
+## Core Math
+
+**Causal self-attention**, with $d_h = C / n_{\text{heads}} = 32$ and a mask that sets future positions ($j > i$) to $-\infty$:
+
+$$\text{Attention}(Q, K, V) = \text{softmax}\left(\frac{Q K^\top}{\sqrt{d_h}} + M\right)V$$
+
+**Pre-norm residual block:**
+
+$$x_1 = x + \text{Attn}(\text{Norm}_1(x)), \qquad x_2 = x_1 + \text{FFN}(\text{Norm}_2(x_1))$$
+
+**RMSNorm (V4):**
+
+$$\text{RMSNorm}(x) = \frac{x}{\sqrt{\frac{1}{d}\sum_i x_i^2 + \epsilon}} \odot g$$
+
+**SwiGLU (V4):**
+
+$$\text{SwiGLU}(x) = W_{\text{down}}\left(\text{SiLU}(W_{\text{gate}}x) \odot W_{\text{val}}x\right)$$
+
+**RoPE (V4):** each pair of dimensions in $Q$ and $K$ is rotated by the angle $m\theta_i$, where $m$ is the token position. Attention scores then depend on relative position.
+
+**Training objective:** next-token cross-entropy,
+
+$$\mathcal{L} = -\frac{1}{BT}\sum_{b,t} \log p_\theta(x_{b,t+1} \mid x_{b,\le t})$$
+
+**Decoding controls**
+
+| Control | Effect |
+| --- | --- |
+| Temperature | Divides logits; below 1 sharpens the distribution, above 1 flattens it |
+| Top-K | Keeps only the `K` most likely tokens |
+| Top-P | Keeps the smallest set of tokens whose probability reaches `P` |
 
 ---
 
@@ -69,56 +182,74 @@ Applies **Temperature scaling** ($z_i / T$), **Top-K filtering**, and **Top-P (N
 ```text
 ScratchGPT/
 ├── tokenizer/
-│   ├── char_tokenizer.py      # V1: character-level vocabulary (stoi / itos)
-│   ├── bpe_tokenizer.py       # V2: Byte-Pair Encoding tokenizer
-│   ├── bpe_512.json           # Saved V2 vocabulary and merge rules
-│   └── byte_tokenizer.py      # V3: UTF-8 byte-level tokenizer (256 values)
-├── data/
-│   ├── input.txt              # Tiny Shakespeare corpus (1,115,394 chars, 65 unique)
-│   └── dataset.py             # Contiguous 90/10 train/val split & shifted batch sampler
-├── embeddings/
-│   └── token_embedding.py     # Learned token + positional embeddings
+│   ├── char_tokenizer.py     # Character vocabulary
+│   ├── bpe_tokenizer.py      # Byte-Pair Encoding
+│   ├── bpe_512.json          # Saved BPE vocabulary and merges
+│   └── byte_tokenizer.py     # UTF-8 bytes
+├── data/                     # Tiny Shakespeare and dataset sampler
+├── embeddings/               # Token and positional embeddings
 ├── attention/
-│   └── self_attention.py      # Manual single-head & multi-head causal attention
-├── transformer/
-│   └── block.py               # Pre-LN decoder block, GELU FFN, residual stream
+│   ├── self_attention.py     # Causal attention (V1–V3)
+│   └── rope.py               # Rotary position embeddings (V4)
+├── transformer/block.py      # Pre-LN decoder block
 ├── model/
-│   └── gpt.py                 # Full ScratchGPT model, GPTConfig & weight init
-├── training/
-│   └── trainer.py             # AdamW, warmup + cosine decay, grad clipping, checkpointing
-├── generation/
-│   └── sampler.py             # Autoregressive generator (Temperature, Top-K, Top-P)
-├── experiments/               # Loss curves, attention heatmaps & ablation studies
-├── checkpoints/               # Saved model checkpoints (.pt)
-├── main.py                    # End-to-end V1 training entry point
-├── train_v2.py                # V2 BPE training entry point
-├── train_v3.py                # V3 byte-level training entry point
-├── app.py                     # Streamlit app: V1/V2/V3 switcher & visualizers
-├── generate.py                # Inference & sampling strategy comparison script
-└── requirements.txt           # Reproducible CPU-only dependencies
+│   ├── gpt.py                # V1–V3 model
+│   └── gpt_v4.py             # V4 model
+├── training/trainer.py       # AdamW, warmup + cosine decay, clipping
+├── generation/sampler.py     # Sampling
+├── experiments/              # Loss curves and ablations
+├── checkpoints/              # Saved models
+├── main.py                   # Train V1
+├── train_v2.py               # Train V2
+├── train_v3.py               # Train V3
+├── train_v4.py               # Train V4
+├── app.py                    # Streamlit app
+├── generate.py               # V1 sampling comparison
+└── requirements.txt
 ```
 
 ---
 
-## Model Configurations (CPU-Optimized)
+## Model Configuration
 
-Tuned to train cleanly on lightweight consumer hardware (Ryzen 5 7430U, 8 GB RAM, CPU-only):
+Tuned for CPU-only training on a Ryzen 5 7430U with 8 GB RAM. All versions use `block_size=128`, `n_embd=128`, `n_head=4` and `n_layer=4`; V1–V3 use `dropout=0.1`.
 
-| Hyperparameter | V1 | V2 | V3 | Description |
-| --- | --- | --- | --- | --- |
-| `vocab_size` | `65` | `512` | `256` | Characters, BPE subwords, or UTF-8 bytes |
-| `block_size` | `128` | `128` | `128` | Maximum context window length |
-| `n_embd` | `128` | `128` | `128` | Embedding / hidden channel dimension ($C$) |
-| `n_head` | `4` | `4` | `4` | Parallel causal attention heads ($d_h = 32$) |
-| `n_layer` | `4` | `4` | `4` | Stacked Transformer decoder blocks |
-| `dropout` | `0.1` | `0.1` | `0.1` | Regularization rate across attention & MLP |
-| **Parameters** | **~817K** | **~931K** | **~866K** | About 3–4 MB of weights |
+| Version | Parameters | Random-guess loss | Validation loss |
+| --- | --- | --- | --- |
+| V1 | ~817K | 4.1744 | ~1.55–1.65 |
+| V2 | ~931K | 6.2383 | add your result |
+| V3 | ~866K | 5.5452 | 1.7678 (step 2,250), 2.5505 bits/byte |
+| V4 | add your count | ln(V) | add your result |
+
+Losses are per token, so they aren't directly comparable across tokenizers. Compare **bits per character** instead: `loss / ln(2) / average characters per token`.
+
+---
+
+### Bits per character
+
+| Version | Bits per character |
+| --- | --- |
+| V1 | ~2.24–2.38 |
+| V2 | add your result |
+| V3 | ~2.55 (ASCII text, so 1 byte = 1 character) |
+| V4 | add your result |
+
+Lower is better. On these figures V1 is ahead of V3: a wider vocabulary alone doesn't improve compression at this size and training budget.
+
+### V2 training recipe
+
+| Setting | Value |
+| --- | --- |
+| Optimizer | AdamW with gradient clipping |
+| Steps / batch size | 2,500 / 32 |
+| Learning rate | 100-step warmup to `5e-4`, cosine decay to `5e-5` |
+| Evaluation | Every 250 steps |
+| Seed | 42 |
+| Data split | 90% train, 10% validation |
 
 ---
 
 ## Quickstart
-
-### 1. Environment Setup (CPU-Only)
 
 ```bash
 python -m venv venv
@@ -126,77 +257,47 @@ source venv/bin/activate        # Windows: .\venv\Scripts\Activate.ps1
 pip install --upgrade pip
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
+
+python main.py                  # Train V1
+python train_v2.py              # Train V2 (also builds the BPE vocabulary)
+python train_v3.py              # Train V3
+python train_v4.py              # Train V4
+
+streamlit run app.py            # Web app
+python generate.py              # Compare sampling temperatures (V1)
 ```
 
-### 2. Train ScratchGPT V1
+### Inside the app
 
-Trains on Tiny Shakespeare for 2,500 steps with warmup + cosine learning-rate scheduling, saves the best validation checkpoint to `checkpoints/gpt_v1.pt`, and exports the loss curve to `experiments/v1_loss_curve.png`:
-
-```bash
-python main.py
-```
-
-* **Untrained Theoretical Baseline Loss:** $-\ln(1/65) \approx 4.1744$
-* **Trained V1 Validation Loss (2,500 steps):** `~1.55 – 1.65`
-
-### 3. Train ScratchGPT V2
-
-Learns a 512-token BPE vocabulary (cached in `tokenizer/bpe_512.json`), then trains for 2,500 steps (batch size 32, learning rate `5e-4` → `5e-5`, 100 warmup steps). Saves to `checkpoints/gpt_v2.pt` and `experiments/v2_loss_curve.png`:
-
-```bash
-python train_v2.py
-```
-
-* **Untrained Theoretical Baseline Loss:** $\ln(512) \approx 6.2383$
-* **Trained V2 Validation Loss (2,500 steps):** `add your result`
-
-> V1 and V2 losses are not directly comparable: V1 is measured per character, V2 per subword token. Divide the V2 loss by its average characters per token for a fairer comparison.
-
-### 4. Train ScratchGPT V3
-
-Encodes text as raw UTF-8 bytes, so the model has a fixed 256-value vocabulary and no out-of-vocabulary tokens. Trains for 2,500 steps and saves to `checkpoints/gpt_v3.pt` and `experiments/v3_loss_curve.png`:
-
-```bash
-python train_v3.py
-```
-
-* **Untrained Theoretical Baseline Loss:** $\ln(256) \approx 5.5452$
-* **Trained V3 Validation Loss (2,250 steps):** `1.7678`
-* **Bits Per Byte:** `2.5505`
-
-The byte-level loss is directly comparable to V1 and V2 by characters/bytes converted to bits-per-byte where needed.
-
-### 5. Launch the Web App
-
-Switch between V1, V2, and V3; generate text; inspect characters, subword tokens, or UTF-8 bytes; and view attention heatmaps and training curves:
-
-```bash
-streamlit run app.py
-```
-
-### 6. Generate Shakespearean Text
-
-Loads the trained V1 checkpoint and compares Conservative (`T=0.6`), Balanced (`T=0.8`), and Creative (`T=1.1`) sampling:
-
-```bash
-python generate.py
-```
+| Tab | What you can do |
+| --- | --- |
+| **Generate** | Prompt any version, tune sampling and see generation speed |
+| **Tokens** | Compare how text splits into characters, subwords or bytes |
+| **Attention** | Pick a layer and head and view its causal heatmap |
+| **Training** | Plot train and validation loss against random guessing |
 
 ---
 
-## Progressive Model Roadmap
+## Limitations
 
-* [x] **V1 — Character-Level GPT:** End-to-end decoder architecture trained on Tiny Shakespeare (`vocab_size=65`).
-* [x] **V2 — Subword / BPE Tokenizer:** Replace character tokens with Byte-Pair Encoding to compress sequence length and capture morphemes.
-* [x] **V3 — Byte-Level GPT:** UTF-8 byte vocabulary (`vocab_size=256`) for universal text representation without out-of-vocabulary tokens.
-* [ ] **V4 — Architectural Upgrades:** RMSNorm, SwiGLU feed-forward layers, Rotary Position Embeddings (RoPE), and KV-cache inference.
+- Trained only on Tiny Shakespeare, so it imitates style and has no factual knowledge.
+- The context window is 128 tokens.
+- V1 and V2 can only encode characters that appear in the training text.
+- This is a learning project, not a production model.
 
 ---
+
+## Roadmap
+
+* [x] **V1:** Character-level GPT
+* [x] **V2:** BPE subword tokenizer
+* [x] **V3:** Byte-level GPT
+* [x] **V4:** RMSNorm, SwiGLU, RoPE and KV-cache
 
 ## Ablation & Visualization Experiments
 
-* [x] **Attention Weight Visualization:** Head-level causal attention heatmaps for both versions, in the web app.
-* [x] **Single-Head vs. Multi-Head Attention:** Compare validation loss at equal parameter counts (`1×128` vs. `4×32`).
-* [x] **Residual Connection Ablation:** Measure gradient norm decay and training instability when skip connections are removed.
-* [x] **Context Length & Depth Scaling:** Evaluate `block_size` (`64` vs. `128` vs. `256`) and `n_layer` (`2` vs. `4` vs. `6`).
-* [ ] **Sampling Trade-Offs:** Systematic comparison of Temperature, Top-K, and Top-P on repetition and coherence.
+* [x] Attention heatmaps for all versions
+* [x] Single-head (`1×128`) vs. multi-head (`4×32`) attention
+* [x] Residual connection removal and gradient norm decay
+* [x] Context length (`64` / `128` / `256`) and depth (`2` / `4` / `6`) scaling
+* [ ] Sampling trade-offs: Temperature, Top-K and Top-P

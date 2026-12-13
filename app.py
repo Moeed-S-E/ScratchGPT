@@ -1,13 +1,17 @@
 import html
 import math
 import os
+import time
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 import torch
+import torch.nn.functional as F
 
+from attention.rope import apply_rope
 from generation.sampler import TextGenerator
+from model.gpt_v4 import GPTV4Config, ScratchGPTV4
 from tokenizer.bpe_tokenizer import BPETokenizer
 from tokenizer.byte_tokenizer import ByteTokenizer
 from tokenizer.char_tokenizer import CharTokenizer
@@ -20,6 +24,7 @@ MODELS = {
     "V1 Char": {"checkpoint": "checkpoints/gpt_v1.pt", "train": "python main.py"},
     "V2 BPE": {"checkpoint": "checkpoints/gpt_v2.pt", "train": "python train_v2.py"},
     "V3 Byte": {"checkpoint": "checkpoints/gpt_v3.pt", "train": "python train_v3.py"},
+    "V4 RoPE": {"checkpoint": "checkpoints/gpt_v4.pt", "train": "python train_v4.py"},
 }
 
 INK, MUTED, LINE, PINE = "#161616", "#6B6B66", "#E4E4DE", "#0F5C46"
@@ -47,6 +52,7 @@ st.markdown(
         border: 1px solid {LINE}; border-radius: 6px; padding: 2.5rem clamp(1.25rem, 6vw, 4rem); margin: 1rem 0;
     }}
     .script span {{ color: {MUTED}; }}
+    .perf {{ color: {MUTED}; font-size: .84rem; margin-bottom: .75rem; }}
     .tokens {{ background: #fff; border: 1px solid {LINE}; border-radius: 6px; padding: 1.5rem; line-height: 2.4; }}
     .tokens i {{ font-style: normal; font-family: ui-monospace, monospace; white-space: pre; padding: .25rem .2rem; margin-right: 2px; border-radius: 4px; background: #E3EEE7; }}
     .tokens i:nth-of-type(even) {{ background: #ECECE6; }}
@@ -75,11 +81,6 @@ def load_bpe() -> BPETokenizer:
     return BPETokenizer.load(BPE_PATH)
 
 
-@st.cache_resource
-def load_byte_tokenizer() -> ByteTokenizer:
-    return ByteTokenizer()
-
-
 @st.cache_data
 def chars_per_token() -> float:
     """Measured on a slice of the validation split."""
@@ -95,17 +96,79 @@ def load_generator(checkpoint_path: str) -> tuple[TextGenerator, dict]:
     return generator, ckpt
 
 
-def extract_attention_weights(generator, idx, layer_idx, head_idx):
+@st.cache_resource
+def load_v4_model(checkpoint_path: str) -> tuple[ScratchGPTV4, dict]:
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    model = ScratchGPTV4(GPTV4Config(**ckpt["config"]))
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+    return model, ckpt
+
+
+@torch.no_grad()
+def generate_v4_cached(model, idx, max_new_tokens=250, temperature=0.8, top_k=40, top_p=0.90):
+    """Autoregressive generation for V4 with KV-cache, temperature, Top-K and Top-P."""
+    block_size = model.config.block_size
+    logits, _, past_kvs = model(idx[:, -block_size:], use_cache=True)
+
+    for step in range(max_new_tokens):
+        step_logits = logits[:, -1, :] / temperature
+
+        if top_k:
+            v, _ = torch.topk(step_logits, min(top_k, step_logits.size(-1)))
+            step_logits[step_logits < v[:, [-1]]] = float("-inf")
+
+        if top_p is not None and 0.0 < top_p < 1.0:
+            sorted_logits, sorted_indices = torch.sort(step_logits, descending=True)
+            remove = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1) > top_p
+            remove[..., 1:] = remove[..., :-1].clone()
+            remove[..., 0] = False
+            step_logits[remove.scatter(1, sorted_indices, remove)] = float("-inf")
+
+        idx_next = torch.multinomial(F.softmax(step_logits, dim=-1), num_samples=1)
+        idx = torch.cat((idx, idx_next), dim=1)
+
+        if step == max_new_tokens - 1:
+            break  # no need for another forward pass
+        if past_kvs[0][0].size(2) >= block_size:
+            # Cache is full: rebuild it over the sliding window
+            logits, _, past_kvs = model(idx[:, -block_size:], use_cache=True)
+        else:
+            logits, _, past_kvs = model(idx_next, past_kvs=past_kvs, use_cache=True)
+
+    return idx
+
+
+@torch.no_grad()
+def extract_attention_weights(model_or_gen, idx, layer_idx, head_idx, is_v4):
     """Return the (T, T) attention matrix of one head without changing model files."""
-    model = generator.model
-    idx_cond = idx[:, -model.config.block_size:]
-    with torch.no_grad():
-        x = model.embeddings(idx_cond)
+    model = model_or_gen if is_v4 else model_or_gen.model
+    idx = idx[:, -model.config.block_size:]
+
+    if not is_v4:
+        x = model.embeddings(idx)
         for i in range(layer_idx):
             x = model.blocks[i](x)
         block = model.blocks[layer_idx]
         _, weights = block.attn.heads[head_idx](block.ln1(x), return_weights=True)
-    return weights[0]
+        return weights[0]
+
+    B, T = idx.shape
+    x = model.tok_emb(idx)
+    for i in range(layer_idx):
+        x, _ = model.blocks[i](x, use_cache=False)
+
+    block = model.blocks[layer_idx]
+    attn = block.attn
+    q, k, _ = attn.qkv_proj(block.norm1(x)).chunk(3, dim=-1)
+    q = q.view(B, T, attn.num_heads, attn.head_dim).transpose(1, 2)
+    k = k.view(B, T, attn.num_heads, attn.head_dim).transpose(1, 2)
+    q = apply_rope(q, attn.rope_cos, attn.rope_sin, pos_offset=0)
+    k = apply_rope(k, attn.rope_cos, attn.rope_sin, pos_offset=0)
+
+    scores = (q[:, head_idx] @ k[:, head_idx].transpose(-2, -1)) * attn.head_dim ** -0.5
+    scores = scores.masked_fill(attn.tril[:T, :T] == 0, float("-inf"))
+    return F.softmax(scores, dim=-1)[0]
 
 
 def style_figure(fig, height):
@@ -116,7 +179,20 @@ def style_figure(fig, height):
         font=dict(family="Schibsted Grotesk, sans-serif", color=INK),
         margin=dict(l=10, r=10, t=30, b=10),
     )
-    st.plotly_chart(fig, use_container_width=True, theme=None, config={"displayModeBar": False})
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False})
+
+
+def show_chips(labels, ids):
+    chips = "".join(
+        f'<i title="ID {i}">{html.escape(label)}</i> ' for label, i in zip(labels, ids)
+    )
+    st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
+    with st.expander("Token IDs"):
+        st.code(str(ids), language="text")
+
+
+def visible(piece: str) -> str:
+    return piece.replace(" ", "·").replace("\n", "↵")
 
 
 st.markdown(
@@ -129,29 +205,44 @@ st.markdown(
 with st.sidebar:
     version = st.radio("Model", list(MODELS), horizontal=True)
 
-is_bpe = version == "V2 BPE"
-is_byte = version == "V3 Byte"
+is_v4 = version == "V4 RoPE"
 checkpoint = MODELS[version]["checkpoint"]
-missing = [p for p in [checkpoint] + ([BPE_PATH] if is_bpe else []) if not os.path.exists(p)]
-if missing:
-    st.error(f"Missing `{'`, `'.join(missing)}`. Run `{MODELS[version]['train']}` to create it.")
+
+if not os.path.exists(checkpoint):
+    st.error(f"Missing `{checkpoint}`. Run `{MODELS[version]['train']}` to create it.")
+    st.stop()
+
+if is_v4:
+    runner, ckpt = load_v4_model(checkpoint)
+    model = runner
+else:
+    runner, ckpt = load_generator(checkpoint)
+    model = runner.model
+cfg = model.config
+total_params = sum(p.numel() for p in model.parameters())
+
+# The vocabulary size tells us which tokenizer the checkpoint was trained with
+is_byte = cfg.vocab_size == 256
+is_bpe = cfg.vocab_size == 512
+
+if is_bpe and not os.path.exists(BPE_PATH):
+    st.error(f"Missing `{BPE_PATH}`. Run `python train_v2.py` to create the BPE tokenizer.")
     st.stop()
 
 if is_bpe:
-    tokenizer = load_bpe()
-    alphabet = tokenizer.char_to_id  # type: ignore
-    unit = "tokens"
+    tokenizer, unit = load_bpe(), "tokens"
+    alphabet = tokenizer.char_to_id
 elif is_byte:
-    tokenizer = load_byte_tokenizer()
+    tokenizer, unit = ByteTokenizer(), "bytes"
     alphabet = None
-    unit = "bytes"
 else:
-    tokenizer = load_char_tokenizer()
-    alphabet = tokenizer.stoi  # type: ignore
-    unit = "characters"
-generator, ckpt = load_generator(checkpoint)
-cfg = generator.model.config
-total_params = sum(p.numel() for p in generator.model.parameters())
+    tokenizer, unit = load_char_tokenizer(), "characters"
+    alphabet = tokenizer.stoi
+
+
+def keep_supported(text: str) -> str:
+    return text if alphabet is None else "".join(c for c in text if c in alphabet)
+
 
 with st.sidebar:
     st.subheader("Sampling")
@@ -162,7 +253,10 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Details")
+    # Loss is in nats per token; convert so all four versions are comparable
+    bits_per_char = ckpt["val_loss"] / math.log(2) / (chars_per_token() if is_bpe else 1)
     specs = {
+        "Architecture": "RMSNorm · RoPE · SwiGLU · KV-Cache" if is_v4 else "LayerNorm · Learned Pos · GELU",
         "Parameters": f"{total_params:,}",
         "Layers": cfg.n_layer,
         "Heads": cfg.n_head,
@@ -170,8 +264,7 @@ with st.sidebar:
         "Context": f"{cfg.block_size} {unit}",
         "Vocabulary": f"{cfg.vocab_size} {unit}",
         "Best val loss": f"{ckpt['val_loss']:.4f}",
-        "Bits per byte": f"{ckpt['val_loss'] / math.log(2):.4f}" if is_byte else
-                         f"{ckpt['val_loss'] / (chars_per_token() if is_bpe else 1):.4f}",
+        "Bits per character": f"{bits_per_char:.4f}",
         "At step": ckpt["step"],
     }
     rows = "".join(f"<span>{k}</span><b>{v}</b>" for k, v in specs.items())
@@ -189,12 +282,9 @@ with tab_gen:
     preset = st.radio("Starter", list(presets), horizontal=True)
     prompt_text = st.text_area("Prompt", value=presets[preset], height=110)
 
-    if is_byte:
-        valid_prompt = prompt_text
-    else:
-        valid_prompt = "".join(c for c in prompt_text if c in alphabet)
-        if len(valid_prompt) != len(prompt_text):
-            st.warning("Characters outside the model's vocabulary will be removed.")
+    valid_prompt = keep_supported(prompt_text)
+    if valid_prompt != prompt_text:
+        st.warning("Characters outside the model's vocabulary will be removed.")
 
     if st.button("Generate text", type="primary"):
         if not valid_prompt:
@@ -202,80 +292,48 @@ with tab_gen:
         else:
             with st.spinner("Writing…"):
                 idx = torch.tensor([tokenizer.encode(valid_prompt)], dtype=torch.long)
-                out = generator.generate(
-                    idx, max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k, top_p=top_p
+                options = dict(max_new_tokens=max_new_tokens, temperature=temperature, top_k=top_k, top_p=top_p)
+                t0 = time.perf_counter()
+                if is_v4:
+                    out = generate_v4_cached(runner, idx, **options) # type: ignore
+                else:
+                    out = runner.generate(idx, **options) # type: ignore
+                elapsed = time.perf_counter() - t0
+                # Store the length with the output so moving the slider doesn't relabel it
+                st.session_state[f"output_{version}"] = (
+                    valid_prompt, tokenizer.decode(out[0].tolist()), elapsed, max_new_tokens
                 )
-                st.session_state[f"output_{version}"] = (valid_prompt, tokenizer.decode(out[0].tolist()))
 
     if f"output_{version}" in st.session_state:
-        used_prompt, text = st.session_state[f"output_{version}"]
+        used_prompt, text, elapsed, count = st.session_state[f"output_{version}"]
         head = used_prompt if text.startswith(used_prompt) else ""
+        body = f"<span>{html.escape(head)}</span>{html.escape(text[len(head):])}".replace("\n", "<br>")
+        st.markdown(f'<div class="script">{body}</div>', unsafe_allow_html=True)
+        cache_tag = " · KV-Cache active" if is_v4 else ""
         st.markdown(
-            # Newlines become entities so blank lines don't break Markdown's HTML block
-            '<div class="script">'
-            + f"<span>{html.escape(head)}</span>{html.escape(text[len(head):])}".replace("\n", "&#10;")
-            + "</div>",
+            f'<div class="perf">Generated {count} {unit} in {elapsed:.2f}s ({count / elapsed:.1f} {unit}/s{cache_tag})</div>',
             unsafe_allow_html=True,
         )
-        st.download_button("Download text", text, file_name=f"gpt_{version[:2].lower()}.txt")
+        st.download_button("Download text", text, file_name=f"scratchgpt_{version[:2].lower()}.txt")
 
 with tab_tok:
-    if is_byte:
-        st.caption("See the UTF-8 bytes used by V3. Hover a byte to see its decimal ID.")
-        raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nCafé — hear me speak ☕")
-        ids = tokenizer.encode(raw)
+    st.caption(f"See how {version} splits text into {unit}. Hover one to see its ID.")
+    default = "FIRST CITIZEN:\nCafé, hear me speak ☕" if is_byte else "FIRST CITIZEN:\nBefore we proceed any further."
+    raw = st.text_area("Text to tokenize", value=default, key=f"tok_{version}")
+    clean = keep_supported(raw)
+    if clean != raw:
+        st.warning("Characters outside the model's vocabulary were removed.")
+    if clean:
+        ids = tokenizer.encode(clean)
         m1, m2, m3 = st.columns(3)
-        m1.metric("Characters", len(raw))
-        m2.metric("UTF-8 bytes", len(ids))
-        m3.metric("Bytes per character", f"{len(ids) / len(raw):.2f}" if raw else "0")
-        chips = "".join(
-            f'<i title="Byte {i}">{html.escape(chr(i) if 32 <= i <= 126 else "↵" if i == 10 else f"0x{i:02X}")}</i> '
-            for i in ids
-        )
-        st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
-        with st.expander("Byte IDs"):
-            st.code(str(ids), language="text")
-    elif is_bpe:
-        st.caption("See how BPE groups characters into subwords. Hover a token to see its ID.")
-        if not os.path.exists(BPE_PATH):
-            st.info("Run `python train_v2.py` to create the BPE tokenizer.")
-        bpe = load_bpe()
-        raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nBefore we proceed any further, hear me speak.")
-        clean = "".join(c for c in raw if c in bpe.char_to_id)
-        if clean != raw:
-            st.warning("Characters outside the model's vocabulary were removed.")
-        if clean:
-            ids = bpe.encode(clean)
-            m1, m2, m3 = st.columns(3)
-            m1.metric("V1 characters", len(clean))
-            m2.metric("V2 tokens", len(ids))
-            m3.metric("Characters per token", f"{len(clean) / len(ids):.2f}")
-            chips = "".join(
-                f'<i title="ID {i}">'
-                + html.escape(bpe.vocab[i]).replace(" ", "·").replace("\n", "↵")
-                + "</i> "
-                for i in ids
-            )
-            st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
-            with st.expander("Token IDs"):
-                st.code(str(ids), language="text")
-    else:
-        st.caption("See the individual characters used by V1. Hover a character to see its ID.")
-        char_tokenizer = load_char_tokenizer()
-        raw = st.text_area("Text to tokenize", value="FIRST CITIZEN:\nBefore we proceed any further.")
-        clean = "".join(c for c in raw if c in char_tokenizer.stoi)
-        if clean != raw:
-            st.warning("Characters outside the model's vocabulary were removed.")
-        if clean:
-            ids = char_tokenizer.encode(clean)
-            m1, m2 = st.columns(2)
-            m1.metric("Characters", len(clean))
-            m2.metric("Vocabulary", len(char_tokenizer.stoi))
-            chips = "".join(
-                f'<i title="ID {i}">{html.escape(char_tokenizer.itos[i]).replace(" ", "·").replace("\n", "↵")}</i> '
-                for i in ids
-            )
-            st.markdown(f'<div class="tokens">{chips}</div>', unsafe_allow_html=True)
+        m1.metric("Characters", len(clean))
+        m2.metric(unit.capitalize(), len(ids))
+        m3.metric(f"Characters per {unit[:-1]}", f"{len(clean) / len(ids):.2f}")
+        if is_byte:
+            labels = [visible(chr(i)) if 32 <= i <= 126 or i == 10 else f"0x{i:02X}" for i in ids]
+        else:
+            labels = [visible(tokenizer.decode([i])) for i in ids]
+        show_chips(labels, ids)
 
 with tab_attn:
     st.caption("See which earlier tokens each token looks at. Future positions are always zero.")
@@ -284,11 +342,11 @@ with tab_attn:
     layer_idx = col2.selectbox("Layer", range(cfg.n_layer))
     head_idx = col3.selectbox("Head", range(cfg.n_head))
 
-    seq = sample if is_byte else "".join(c for c in sample if c in alphabet)
+    seq = keep_supported(sample)
     token_ids = tokenizer.encode(seq)[-cfg.block_size:] if seq else []
     if len(token_ids) >= 2:
         ids = torch.tensor([token_ids], dtype=torch.long)
-        weights = extract_attention_weights(generator, ids, layer_idx, head_idx).numpy()
+        weights = extract_attention_weights(runner, ids, layer_idx, head_idx, is_v4).numpy()
         if is_byte:
             labels = [f"{i}: 0x{t:02X}" for i, t in enumerate(token_ids)]
         else:
@@ -304,20 +362,20 @@ with tab_attn:
 
 with tab_metrics:
     history = ckpt.get("history")
+    curve = f"experiments/{version[:2].lower()}_loss_curve.png"
     if history and history.get("step"):
         df = pd.DataFrame(
             {"Step": history["step"], "Train": history["train_loss"], "Validation": history["val_loss"]}
         )
         fig = px.line(df, x="Step", y=["Train", "Validation"], color_discrete_sequence=["#A3A39C", PINE])
         fig.add_hline(
-            y=math.log(cfg.vocab_size), line_dash="dot", line_color=MUTED,
-            annotation_text="Random guessing",
+            y=math.log(cfg.vocab_size), line_dash="dot", line_color=MUTED, annotation_text="Random guessing"
         )
         fig.update_layout(legend=dict(title="", orientation="h", y=1.08), yaxis_title="Loss")
         fig.update_xaxes(showgrid=False)
         fig.update_yaxes(gridcolor=LINE)
         style_figure(fig, 440)
-    elif os.path.exists(curve := f"experiments/{version[:2].lower()}_loss_curve.png"):
+    elif os.path.exists(curve):
         st.image(curve)
     else:
         st.info(f"This checkpoint has no training history. Run `{MODELS[version]['train']}` to record one.")
