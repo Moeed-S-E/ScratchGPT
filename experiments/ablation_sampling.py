@@ -20,7 +20,7 @@ def load_model_and_tokenizer():
     with open("data/input.txt", "r", encoding="utf-8") as f:
         text = f.read()
 
-    v4_ckpt = "checkpoints/scratch_gpt_v4.pt"
+    v4_ckpt = "checkpoints/gpt_v4.pt"
     v1_ckpt = "checkpoints/gpt_v1.pt"
 
     if os.path.exists(v4_ckpt):
@@ -30,7 +30,13 @@ def load_model_and_tokenizer():
         model.load_state_dict(ckpt["model_state_dict"])
         model.eval()
         tok = BPETokenizer.load("tokenizer/bpe_512.json") if cfg.vocab_size == 512 else CharTokenizer(text)
-        return model, tok, f"V4 RoPE (vocab={cfg.vocab_size})", True
+        return model, tok, f"V4 RoPE (vocab={cfg.vv4_path = "checkpoints/gpt_v4.pt" if os.path.exists("checkpoints/gpt_v4.pt") else "checkpoints/scratch_gpt_v4.pt"  # type: ignore
+    candidates = [
+        ("V1 Char", "checkpoints/gpt_v1.pt", False),
+        ("V2 BPE", "checkpoints/gpt_v2.pt", False),
+        ("V3 Byte", "checkpoints/gpt_v3.pt", False),
+        ("V4 RoPE", v4_path, True),
+    ]ocab_size})", True
 
     ckpt = torch.load(v1_ckpt, map_location="cpu", weights_only=True)
     cfg = GPTConfig(**ckpt["config"])

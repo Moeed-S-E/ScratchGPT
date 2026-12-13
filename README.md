@@ -190,14 +190,23 @@ ScratchGPT/
 ├── embeddings/               # Token and positional embeddings
 ├── attention/
 │   ├── self_attention.py     # Causal attention (V1–V3)
-│   └── rope.py               # Rotary position embeddings (V4)
-├── transformer/block.py      # Pre-LN decoder block
+│   ├── rope.py               # Rotary position embeddings (V4)
+│   └── rope_attention.py     # Fused RoPE attention
+├── transformer/
+│   ├── block.py              # Pre-LN decoder block (V1–V3)
+│   ├── modern_block.py       # RMSNorm + SwiGLU decoder block (V4)
+│   └── modern_layers.py      # RMSNorm and SwiGLU layers (V4)
 ├── model/
 │   ├── gpt.py                # V1–V3 model
 │   └── gpt_v4.py             # V4 model
 ├── training/trainer.py       # AdamW, warmup + cosine decay, clipping
 ├── generation/sampler.py     # Sampling
-├── experiments/              # Loss curves and ablations
+├── experiments/
+│   ├── eval_suite.py         # Sampling quality evaluation
+│   ├── ablation_heads.py     # Single-head vs. multi-head experiment
+│   ├── ablation_residuals.py # Residual connection experiment
+│   ├── ablation_scaling.py   # Context and depth scaling experiment
+│   └── ablation_sampling.py  # Sampling strategy experiment
 ├── checkpoints/              # Saved models
 ├── main.py                   # Train V1
 ├── train_v2.py               # Train V2
@@ -205,6 +214,7 @@ ScratchGPT/
 ├── train_v4.py               # Train V4
 ├── app.py                    # Streamlit app
 ├── generate.py               # V1 sampling comparison
+├── .streamlit/               # Streamlit configuration
 └── requirements.txt
 ```
 
@@ -246,6 +256,26 @@ Lower is better. On these figures V1 is ahead of V3: a wider vocabulary alone do
 | Evaluation | Every 250 steps |
 | Seed | 42 |
 | Data split | 90% train, 10% validation |
+
+---
+
+## Model Evaluation
+
+Run the sampling quality evaluation suite:
+
+```bash
+python experiments/eval_suite.py
+```
+
+The suite evaluates the V4 checkpoint when available, otherwise it falls back to V1. Across multiple seeds, it compares greedy decoding with conservative, balanced, nucleus-only, creative and unfiltered sampling, reporting:
+
+| Metric | Meaning |
+| --- | --- |
+| Mean entropy | Distribution uncertainty at each generated token |
+| Distinct-1 / Distinct-2 | Unique unigram / bigram ratios |
+| 3-gram repetition | Fraction of repeated trigram content |
+
+It prints qualitative generation samples and saves a diversity-versus-repetition chart to `experiments/ablation_sampling.png`.
 
 ---
 
@@ -300,4 +330,4 @@ python generate.py              # Compare sampling temperatures (V1)
 * [x] Single-head (`1×128`) vs. multi-head (`4×32`) attention
 * [x] Residual connection removal and gradient norm decay
 * [x] Context length (`64` / `128` / `256`) and depth (`2` / `4` / `6`) scaling
-* [ ] Sampling trade-offs: Temperature, Top-K and Top-P
+* [x] Sampling trade-offs: Temperature, Top-K and Top-P

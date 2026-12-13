@@ -140,6 +140,92 @@ def generate_v4_cached(model, idx, max_new_tokens=250, temperature=0.8, top_k=40
 
 
 @torch.no_grad()
+def evaluate_model_on_validation(model, tokenizer, is_v4, max_windows=64):
+    """Evaluate mean next-token cross-entropy on the validation split."""
+    text = load_text()
+    split = int(len(text) * 0.9)
+    ids = tokenizer.encode(text[split:])
+    block_size = model.config.block_size
+    if len(ids) < block_size + 1:
+        return None
+
+    losses = []
+    step = max(1, (len(ids) - block_size - 1) // max_windows)
+    for start in range(0, len(ids) - block_size - 1, step):
+        chunk = torch.tensor([ids[start:start + block_size + 1]], dtype=torch.long)
+        inputs, targets = chunk[:, :-1], chunk[:, 1:]
+        if is_v4:
+            logits, _ = model(inputs)
+        else:
+            logits, _ = model(inputs)
+        losses.append(F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1)).item())
+        if len(losses) >= max_windows:
+            break
+    return sum(losses) / len(losses)
+
+
+@torch.no_grad()
+def generate_with_metrics(model_runner, tokenizer, prompt_ids, max_new_tokens, temperature, top_k, top_p, is_v4):
+    """Generate text and report mean filtered entropy and generated text metrics."""
+    idx = prompt_ids.clone()
+    block_size = model_runner.config.block_size if is_v4 else model_runner.model.config.block_size
+    entropies = []
+    past_kvs = None
+
+    if is_v4:
+        logits, _, past_kvs = model_runner(idx[:, -block_size:], use_cache=True)
+
+    for step in range(max_new_tokens):
+        if is_v4:
+            step_logits = logits[:, -1, :].clone()
+        else:
+            step_logits, _ = model_runner.model(idx[:, -block_size:])
+            step_logits = step_logits[:, -1, :].clone()
+
+        if temperature == 0.0:
+            idx_next = torch.argmax(step_logits, dim=-1, keepdim=True)
+            entropies.append(0.0)
+        else:
+            scaled = step_logits / temperature
+            if top_k is not None and top_k > 0:
+                values, _ = torch.topk(scaled, min(top_k, scaled.size(-1)))
+                scaled[scaled < values[:, [-1]]] = float("-inf")
+            if top_p is not None and 0.0 < top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                remove = cumulative_probs > top_p
+                remove[..., 1:] = remove[..., :-1].clone()
+                remove[..., 0] = False
+                scaled[remove.scatter(1, sorted_indices, remove)] = float("-inf")
+
+            probs = F.softmax(scaled, dim=-1)
+            valid_probs = probs[probs > 0]
+            entropies.append(-(valid_probs * valid_probs.log()).sum().item())
+            idx_next = torch.multinomial(probs, num_samples=1)
+
+        idx = torch.cat((idx, idx_next), dim=1)
+        if is_v4 and step < max_new_tokens - 1:
+            if past_kvs[0][0].size(2) >= block_size: # type: ignore
+                logits, _, past_kvs = model_runner(idx[:, -block_size:], use_cache=True)
+            else:
+                logits, _, past_kvs = model_runner(idx_next, past_kvs=past_kvs, use_cache=True)
+
+    generated_ids = idx[0, prompt_ids.size(1):].tolist()
+    words = tokenizer.decode(generated_ids).split()
+    if len(words) < 3:
+        metrics = {"distinct_1": 0.0, "distinct_2": 0.0, "rep_3gram": 0.0}
+    else:
+        bigrams = list(zip(words, words[1:]))
+        trigrams = list(zip(words, words[1:], words[2:]))
+        metrics = {
+            "distinct_1": len(set(words)) / len(words),
+            "distinct_2": len(set(bigrams)) / len(bigrams),
+            "rep_3gram": 1.0 - len(set(trigrams)) / len(trigrams),
+        }
+    return tokenizer.decode(generated_ids), sum(entropies) / len(entropies), metrics
+
+
+@torch.no_grad()
 def extract_attention_weights(model_or_gen, idx, layer_idx, head_idx, is_v4):
     """Return the (T, T) attention matrix of one head without changing model files."""
     model = model_or_gen if is_v4 else model_or_gen.model
@@ -270,7 +356,9 @@ with st.sidebar:
     rows = "".join(f"<span>{k}</span><b>{v}</b>" for k, v in specs.items())
     st.markdown(f'<div class="specs">{rows}</div>', unsafe_allow_html=True)
 
-tab_gen, tab_tok, tab_attn, tab_metrics = st.tabs(["Generate", "Tokens", "Attention", "Training"])
+tab_gen, tab_tok, tab_attn, tab_metrics, tab_eval, tab_sampling = st.tabs(
+    ["Generate", "Tokens", "Attention", "Training", "Evaluation", "Sampling"]
+)
 
 with tab_gen:
     presets = {
@@ -379,3 +467,164 @@ with tab_metrics:
         st.image(curve)
     else:
         st.info(f"This checkpoint has no training history. Run `{MODELS[version]['train']}` to record one.")
+
+with tab_eval:
+    st.caption(f"Evaluate {version} on the held-out final 10% of Tiny Shakespeare.")
+
+    if st.button("Evaluate validation split", type="primary", key=f"eval_{version}"):
+        with st.spinner("Measuring validation loss…"):
+            live_loss = evaluate_model_on_validation(model, tokenizer, is_v4)
+            st.session_state[f"live_eval_{version}"] = live_loss
+
+    live_loss = st.session_state.get(f"live_eval_{version}")
+    random_loss = math.log(cfg.vocab_size)
+    measured_loss = live_loss if live_loss is not None else ckpt["val_loss"]
+    measured_bits = measured_loss / math.log(2) / (chars_per_token() if is_bpe else 1)
+
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Validation loss", f"{measured_loss:.4f}", help="Nats per token")
+    c2.metric("Perplexity", f"{math.exp(measured_loss):.2f}")
+    c3.metric("Random guessing", f"{random_loss:.4f}")
+    c4.metric("Bits per character", f"{measured_bits:.4f}")
+
+    df = pd.DataFrame(
+        {
+            "Metric": ["Measured", "Random guessing"],
+            "Loss": [measured_loss, random_loss],
+        }
+    )
+    fig = px.bar(
+        df,
+        x="Metric",
+        y="Loss",
+        color="Metric",
+        color_discrete_map={"Measured": PINE, "Random guessing": "#A3A39C"},
+        text_auto=".3f", # type: ignore
+    )
+    fig.update_layout(showlegend=False, yaxis_title="Cross-entropy (nats)", xaxis_title="")
+    fig.update_yaxes(gridcolor=LINE)
+    style_figure(fig, 360)
+
+    st.divider()
+    st.caption("Saved ablation and scaling charts")
+    chart_files = [
+        "experiments/ablation_heads.png",
+        "experiments/ablation_residuals.png",
+        "experiments/ablation_scaling.png",
+        "experiments/ablation_sampling.png",
+    ]
+    existing_charts = [path for path in chart_files if os.path.exists(path)]
+    if existing_charts:
+        chart_cols = st.columns(2)
+        for index, path in enumerate(existing_charts):
+            chart_cols[index % 2].image(path, caption=os.path.basename(path))
+    else:
+        st.info("No saved experiment charts are available yet.")
+
+with tab_sampling:
+    st.caption(f"Compare decoding strategies on {version} across several seeds.")
+
+    prompt_text = st.text_input(
+        "Sampling prompt",
+        value="FIRST CITIZEN:\nBefore we proceed any further, ",
+        key=f"sampling_prompt_{version}",
+    )
+    seed_count = st.slider("Seeds", 1, 5, 3, key=f"sampling_seeds_{version}")
+    generation_length = st.slider(
+        "Tokens per sample",
+        50,
+        250,
+        150,
+        25,
+        key=f"sampling_length_{version}",
+    )
+
+    strategies = [
+        {"name": "Greedy", "temperature": 0.0, "top_k": None, "top_p": None},
+        {"name": "Conservative", "temperature": 0.5, "top_k": 20, "top_p": None},
+        {"name": "Balanced", "temperature": 0.8, "top_k": 40, "top_p": 0.90},
+        {"name": "Nucleus-only", "temperature": 0.9, "top_k": None, "top_p": 0.92},
+        {"name": "Creative", "temperature": 1.1, "top_k": None, "top_p": 0.95},
+    ]
+
+    if st.button("Run sampling comparison", type="primary", key=f"run_sampling_{version}"):
+        clean_prompt = keep_supported(prompt_text)
+        if not clean_prompt:
+            st.warning("Type at least one supported character.")
+        else:
+            prompt_ids = torch.tensor([tokenizer.encode(clean_prompt)], dtype=torch.long)
+            rows = []
+            previews = {}
+            progress = st.progress(0)
+            total_runs = len(strategies) * seed_count
+            run_number = 0
+
+            for strategy in strategies:
+                d1_values, d2_values, repetition_values, entropy_values = [], [], [], []
+                for seed in range(seed_count):
+                    torch.manual_seed(100 + seed)
+                    text, entropy, metrics = generate_with_metrics(
+                        runner,
+                        tokenizer,
+                        prompt_ids,
+                        generation_length,
+                        strategy["temperature"],
+                        strategy["top_k"],
+                        strategy["top_p"],
+                        is_v4,
+                    )
+                    d1_values.append(metrics["distinct_1"])
+                    d2_values.append(metrics["distinct_2"])
+                    repetition_values.append(metrics["rep_3gram"])
+                    entropy_values.append(entropy)
+                    if seed == 0:
+                        previews[strategy["name"]] = text[:180].replace("\n", " ")
+                    run_number += 1
+                    progress.progress(run_number / total_runs)
+
+                rows.append(
+                    {
+                        "Strategy": strategy["name"],
+                        "Entropy": sum(entropy_values) / seed_count,
+                        "Distinct-1": sum(d1_values) / seed_count,
+                        "Distinct-2": sum(d2_values) / seed_count,
+                        "3-Gram repetition": sum(repetition_values) / seed_count,
+                    }
+                )
+
+            st.session_state[f"sampling_rows_{version}"] = rows
+            st.session_state[f"sampling_previews_{version}"] = previews
+            progress.empty()
+
+    rows = st.session_state.get(f"sampling_rows_{version}")
+    previews = st.session_state.get(f"sampling_previews_{version}", {})
+    if rows:
+        df = pd.DataFrame(rows)
+        st.dataframe(
+            df.style.format(
+                {
+                    "Entropy": "{:.3f}",
+                    "Distinct-1": "{:.3f}",
+                    "Distinct-2": "{:.3f}",
+                    "3-Gram repetition": "{:.1%}",
+                }
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        fig = px.bar(
+            df,
+            x="Strategy",
+            y=["Distinct-2", "Entropy"],
+            barmode="group",
+            color_discrete_sequence=[PINE, "#A3A39C"],
+        )
+        fig.update_layout(yaxis_title="Score", legend=dict(title="", orientation="h", y=1.08))
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(gridcolor=LINE)
+        style_figure(fig, 420)
+
+        for name, preview in previews.items():
+            st.markdown(f"**{name}**")
+            st.markdown(f'<div class="script">{html.escape(preview)}</div>', unsafe_allow_html=True)
